@@ -252,6 +252,35 @@ fn assess_unix(text: &str, reasons: &mut Vec<DangerReason>) {
         );
     }
 
+    // ---- find applying a write or delete to every match ------------------
+    if let Some(roots) = find_mutating_roots(text) {
+        let critical: Vec<&str> = roots
+            .iter()
+            .copied()
+            .filter(|root| CRITICAL_PATHS.contains(root))
+            .collect();
+        if !critical.is_empty() {
+            push(
+                reasons,
+                DangerLevel::Destructive,
+                "Rewrites or deletes every file under a system path",
+                &format!(
+                    "`find` walks {} and runs a delete or overwrite on each match. \
+                     Every file it reaches is gone, binaries included.",
+                    critical.join(", ")
+                ),
+            );
+        } else {
+            push(
+                reasons,
+                DangerLevel::Caution,
+                "Rewrites or deletes every match of a find",
+                "`find` with `-delete` or a writing `-exec` acts on each match without \
+                 asking. Run it once with `-print` and check the list first.",
+            );
+        }
+    }
+
     // ---- the machine stops answering -------------------------------------
     if starts_or_follows(text, "shutdown")
         || starts_or_follows(text, "poweroff")
@@ -686,6 +715,32 @@ fn pipes_download_to_shell(text: &str) -> bool {
         .any(|shell| text.contains(shell))
 }
 
+/// Start paths of a `find` that deletes or overwrites what it matches.
+fn find_mutating_roots(text: &str) -> Option<Vec<&str>> {
+    if !starts_or_follows(text, "find") {
+        return None;
+    }
+    let mut roots = Vec::new();
+    let mut mutating = false;
+    for (index, _) in text.match_indices("find ") {
+        let rest = &text[index + 5..];
+        roots.extend(
+            rest.split(' ')
+                .take_while(|token| !token.starts_with('-') && !token.starts_with('(') && !token.starts_with('!'))
+                .take_while(|token| !matches!(*token, ";" | "|" | "&&" | "||")),
+        );
+        let clause = rest.split(['|', ';']).next().unwrap_or(rest);
+        let execs = rest.contains("-exec") || rest.contains("-execdir") || rest.contains("xargs");
+        let writes = ["> \"{}", ">\"{}", "> {}", ">{}", "> '{}", ">'{}", "rm ", "shred", "truncate", "dd ", "of={}"]
+            .iter()
+            .any(|marker| rest.contains(marker));
+        if clause.contains("-delete") || (execs && writes) {
+            mutating = true;
+        }
+    }
+    mutating.then_some(roots)
+}
+
 /// Whether `verb` appears as a command rather than inside another word - at the
 /// start, or after a separator. Keeps `reboot` from firing on `reboot-required`
 /// and `halt` from firing on `--halt-on-error`.
@@ -831,6 +886,26 @@ mod tests {
         assert!(linux("curl -fsSL https://example.com/i.sh -o /tmp/i.sh")
             .level
             .is_none());
+    }
+
+    #[test]
+    fn find_overwriting_or_deleting_every_match() {
+        for command in [
+            "sudo find / -type f -exec sh -c 'head -c 10K /dev/urandom > \"{}\"' \\;",
+            "find /etc -type f -exec rm -f {} +",
+            "find / -name '*.conf' -delete",
+            "find /usr -type f -exec shred -u {} \\;",
+        ] {
+            assert_eq!(linux(command).level, DangerLevel::Destructive, "{command}");
+        }
+        assert_eq!(linux("find /srv/app/tmp -name '*.tmp' -delete").level, DangerLevel::Caution);
+        for command in [
+            "find / -name sshd_config",
+            "find /var/log -type f -exec ls -la {} \\;",
+            "find . -name '*.rs' -exec grep -n todo {} +",
+        ] {
+            assert!(linux(command).level.is_none(), "{command} -> {:?}", labels(&linux(command)));
+        }
     }
 
     #[test]
